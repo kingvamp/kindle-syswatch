@@ -6,10 +6,10 @@
 
 - CPU、GPU 负载、温度、功耗、频率和两分钟曲线
 - 内存、磁盘、网络与系统运行时间
-- Codex 每周额度及重置时间
-- Kindle 断线后自动重试，电脑端短时读取失败时保留最近一次 Codex 数据
+- Codex 每周额度或 Antigravity 多配额池（5 小时/周配额及重置时间）监控
+- Kindle 断线后自动重试，电脑端短时读取失败时保留最近一次 AI 配额数据
 - Windows 热点网关自动发现，无需在 Kindle 固定电脑 IP
-- 可配置硬件名称、节点标识、刷新提示和设备型号
+- 可配置硬件名称、节点标识、刷新提示、设备型号与中英文界面切换（`language = "zh"` / `"en"`）
 
 <p align="center">
   <img src="docs/images/dashboard-example.png" alt="Kindle SYSWATCH 仪表盘示例" width="536">
@@ -45,9 +45,12 @@
    $token
    ```
 
-   打开 `config.toml`，替换 `auth_token`，并按本机硬件修改 `[dashboard]`。不要提交这个文件。
+   打开 `config.toml`，替换 `auth_token`，并按本机硬件修改 `[dashboard]`（可通过 `language = "zh"` / `"en"` 切换中英文，通过 `[paths]` 配置等宽与中文字体路径）。不要提交这个文件。
 
-4. 如需显示 Codex 额度，先安装 Codex CLI 并执行 `codex login status`。没有 Codex CLI 时，其他监控模块仍可使用。
+4. 如需显示 AI 配额，在 `config.toml` 的 `[dashboard]` 中将 `ai_monitor` 设为 `"antigravity"` 或 `"codex"`：
+   - 选择 `"antigravity"`：安装官方 Antigravity CLI（`irm https://antigravity.google/cli/install.ps1 | iex`），无需手动保持终端开启，服务会通过官方 `--settings` + `statusLine` 回调在隐藏 ConPTY 中零消耗拉取多配额池与订阅等级。
+   - 选择 `"codex"`：安装 Codex CLI 并执行 `codex login status`。
+   未启用或未登录 AI CLI 时，其他硬件监控模块仍可正常使用。
 
 5. Kindle 连接电脑热点后，以管理员 PowerShell 创建仅允许该 Kindle 访问的防火墙规则：
 

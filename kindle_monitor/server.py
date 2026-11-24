@@ -1,3 +1,4 @@
+# HTTP 监控服务端入口；调度传感器、Codex 与 Antigravity 后台轮询并对外输出仪表盘 PNG 与状态 JSON。
 from __future__ import annotations
 
 import argparse
@@ -13,14 +14,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from .antigravity_usage import AntigravityUsage, AntigravityUsageClient
 from .codex_usage import CodexUsage, CodexUsageClient
-from .config import Settings, load_settings
+from .config import PROJECT_ROOT, Settings, load_settings
 from .render import DashboardRenderer
 from .sensors import SensorSampler
 
 
 class MonitorState:
     def __init__(self, settings: Settings) -> None:
+        """初始化传感器采集器、AI 配额客户端与仪表盘渲染器状态。"""
         self.settings = settings
         self.sensors = SensorSampler(
             settings.sensor_bridge,
@@ -29,22 +32,40 @@ class MonitorState:
             settings.amd_sample_interval_seconds,
         )
         self.codex_client = CodexUsageClient(settings.codex_binary)
+        self.antigravity_client = AntigravityUsageClient(
+            settings.agy_binary,
+            project_root=PROJECT_ROOT,
+            runtime_dir=settings.runtime_dir,
+        )
         self.renderer = DashboardRenderer(settings)
         self._codex = CodexUsage(False, error="not fetched yet")
         self._codex_lock = threading.Lock()
+        self._antigravity = AntigravityUsage(False, error="not fetched yet")
+        self._antigravity_lock = threading.Lock()
         self._stop = threading.Event()
         self._codex_thread = threading.Thread(target=self._codex_loop, name="codex-usage", daemon=True)
+        self._antigravity_thread = threading.Thread(
+            target=self._antigravity_loop,
+            name="antigravity-usage",
+            daemon=True,
+        )
 
     def start(self) -> None:
+        """启动传感器采集与当前启用的 AI 配额后台轮询线程。"""
         self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.sensors.start()
-        self._codex_thread.start()
+        if self.settings.ai_monitor == "antigravity":
+            self._antigravity_thread.start()
+        else:
+            self._codex_thread.start()
 
     def stop(self) -> None:
+        """停止后台采集线程。"""
         self._stop.set()
         self.sensors.stop()
 
     def _codex_loop(self) -> None:
+        """按固定周期轮询 Codex 账号每周配额。"""
         while not self._stop.is_set():
             usage = self.codex_client.read()
             for _ in range(2):
@@ -64,18 +85,50 @@ class MonitorState:
                     self._codex = usage
             self._stop.wait(self.settings.codex_interval_seconds)
 
+    def _antigravity_loop(self) -> None:
+        """按固定周期轮询 Antigravity 官方 CLI 多配额池状态。"""
+        retain_seconds = max(300.0, self.settings.antigravity_interval_seconds * 3.0)
+        while not self._stop.is_set():
+            usage = self.antigravity_client.read(stop_event=self._stop)
+            if not usage.available and not self._stop.wait(5):
+                usage = self.antigravity_client.read(stop_event=self._stop)
+
+            with self._antigravity_lock:
+                current = self._antigravity
+                if usage.available:
+                    self._antigravity = usage
+                elif current.available and time.time() - current.fetched_at < retain_seconds:
+                    # 短时网络抖动期间保留最近一次成功配额，避免 Kindle 频繁闪烁离线。
+                    self._antigravity = replace(current, error=usage.error)
+                else:
+                    self._antigravity = usage
+            self._stop.wait(self.settings.antigravity_interval_seconds)
+
     def codex(self) -> CodexUsage:
+        """线程安全地读取当前 Codex 配额快照。"""
         with self._codex_lock:
             return self._codex
 
+    def antigravity(self) -> AntigravityUsage:
+        """线程安全地读取当前 Antigravity 配额快照。"""
+        with self._antigravity_lock:
+            return self._antigravity
+
     def dashboard(self) -> bytes:
-        content, preview = self.renderer.render(self.sensors.snapshot(), self.codex())
+        """渲染最新仪表盘 PNG 并同步保存本地预览图。"""
+        content, preview = self.renderer.render(
+            self.sensors.snapshot(),
+            self.codex(),
+            self.antigravity(),
+        )
         preview.save(self.settings.runtime_dir / "dashboard-preview.png")
         return content
 
     def status(self) -> dict[str, Any]:
+        """汇总传感器与当前 AI 监控状态供 /api/status 返回。"""
         snapshot = self.sensors.snapshot()
         codex = self.codex()
+        antigravity = self.antigravity()
         metrics = self.renderer.metrics(snapshot)
         cpu_sensor_clock = snapshot.find(
             "Cpu",
@@ -86,6 +139,7 @@ class MonitorState:
         return {
             "ok": not snapshot.error,
             "generated_at": int(time.time()),
+            "ai_monitor": self.settings.ai_monitor,
             "sensors": {
                 "cpu_load": metrics.cpu_load,
                 "cpu_temp": metrics.cpu_temp,
@@ -100,6 +154,7 @@ class MonitorState:
                 "amd_error": snapshot.amd_error,
             },
             "codex": asdict(codex),
+            "antigravity": asdict(antigravity),
         }
 
 
