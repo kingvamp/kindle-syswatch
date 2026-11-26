@@ -54,6 +54,24 @@ detect_server_host() {
     return 1
 }
 
+read_kindle_battery() {
+    command -v lipc-get-prop >/dev/null 2>&1 || return 1
+    batt_level="$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)" || return 1
+    batt_level="$(printf '%s' "$batt_level" | tr -d ' \t\r\n')"
+    case "$batt_level" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$batt_level" -ge 0 ] && [ "$batt_level" -le 100 ] || return 1
+
+    is_charging="$(lipc-get-prop com.lab126.powerd isCharging 2>/dev/null | tr -d ' \t\r\n')"
+    case "$is_charging" in
+        0|1) ;;
+        *) is_charging=0 ;;
+    esac
+
+    printf '&batt=%s&charging=%s\n' "$batt_level" "$is_charging"
+}
+
 download_dashboard() {
     server_host="$(detect_server_host)" || {
         echo "No server host and no Wi-Fi default gateway" >>"$LOG_FILE"
@@ -61,7 +79,8 @@ download_dashboard() {
     }
     server_url="http://${server_host}:${SERVER_PORT:-8765}/dashboard.png?token=${AUTH_TOKEN}"
     cache_buster="$(date +%s)"
-    request_url="${server_url}&t=${cache_buster}"
+    battery_query="$(read_kindle_battery 2>/dev/null || true)"
+    request_url="${server_url}&t=${cache_buster}${battery_query}"
 
     rm -f "$TEMP_FILE"
     if command -v wget >/dev/null 2>&1; then

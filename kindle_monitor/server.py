@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from .antigravity_usage import AntigravityUsage, AntigravityUsageClient
 from .codex_usage import CodexUsage, CodexUsageClient
 from .config import PROJECT_ROOT, Settings, load_settings
-from .render import DashboardRenderer
+from .render import DashboardRenderer, KindleBattery
 from .sensors import SensorSampler
 
 
@@ -42,6 +42,9 @@ class MonitorState:
         self._codex_lock = threading.Lock()
         self._antigravity = AntigravityUsage(False, error="not fetched yet")
         self._antigravity_lock = threading.Lock()
+        self._kindle_battery: KindleBattery | None = None
+        self._kindle_battery_at: float = 0.0
+        self._kindle_battery_lock = threading.Lock()
         self._stop = threading.Event()
         self._codex_thread = threading.Thread(target=self._codex_loop, name="codex-usage", daemon=True)
         self._antigravity_thread = threading.Thread(
@@ -114,12 +117,26 @@ class MonitorState:
         with self._antigravity_lock:
             return self._antigravity
 
-    def dashboard(self) -> bytes:
+    def record_kindle_battery(self, battery: KindleBattery) -> None:
+        """线程安全地记录最近一次 Kindle 上报的电量与充电状态。"""
+        with self._kindle_battery_lock:
+            self._kindle_battery = battery
+            self._kindle_battery_at = time.time()
+
+    def kindle_battery(self) -> tuple[KindleBattery | None, float]:
+        """线程安全地读取最近一次 Kindle 上报电量及其时间戳。"""
+        with self._kindle_battery_lock:
+            return self._kindle_battery, self._kindle_battery_at
+
+    def dashboard(self, kindle_battery: KindleBattery | None = None) -> bytes:
         """渲染最新仪表盘 PNG 并同步保存本地预览图。"""
+        if kindle_battery is not None:
+            self.record_kindle_battery(kindle_battery)
         content, preview = self.renderer.render(
             self.sensors.snapshot(),
             self.codex(),
             self.antigravity(),
+            kindle_battery=kindle_battery,
         )
         preview.save(self.settings.runtime_dir / "dashboard-preview.png")
         return content
@@ -129,6 +146,7 @@ class MonitorState:
         snapshot = self.sensors.snapshot()
         codex = self.codex()
         antigravity = self.antigravity()
+        battery, battery_at = self.kindle_battery()
         metrics = self.renderer.metrics(snapshot)
         cpu_sensor_clock = snapshot.find(
             "Cpu",
@@ -140,6 +158,15 @@ class MonitorState:
             "ok": not snapshot.error,
             "generated_at": int(time.time()),
             "ai_monitor": self.settings.ai_monitor,
+            "kindle_battery": (
+                {
+                    "level": battery.level,
+                    "charging": battery.charging,
+                    "reported_at": int(battery_at),
+                }
+                if battery is not None
+                else None
+            ),
             "sensors": {
                 "cpu_load": metrics.cpu_load,
                 "cpu_temp": metrics.cpu_temp,
@@ -183,13 +210,29 @@ class RequestHandler(BaseHTTPRequestHandler):
         supplied = (query.get("token") or [""])[0]
         return hmac.compare_digest(expected, supplied)
 
+    @staticmethod
+    def _parse_kindle_battery(query: dict[str, list[str]]) -> KindleBattery | None:
+        """从查询参数解析 Kindle 电量百分比与充电状态，非法或缺失时返回 None。"""
+        raw_level = (query.get("batt") or [""])[0].strip()
+        if not raw_level or not raw_level.isdigit():
+            return None
+        level = int(raw_level)
+        if not 0 <= level <= 100:
+            return None
+        raw_charging = (query.get("charging") or ["0"])[0].strip()
+        charging = raw_charging == "1"
+        return KindleBattery(level=level, charging=charging)
+
     def do_GET(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path != "/healthz" and not self._authorized():
             self._send(403, "text/plain; charset=utf-8", b"forbidden\n")
             return
         if path in ("/", "/dashboard.png"):
-            self._send(200, "image/png", self.state.dashboard())
+            query = parse_qs(parsed.query)
+            kindle_battery = self._parse_kindle_battery(query)
+            self._send(200, "image/png", self.state.dashboard(kindle_battery))
             return
         if path == "/api/status":
             body = json.dumps(self.state.status(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")

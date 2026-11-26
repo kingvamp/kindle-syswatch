@@ -19,12 +19,10 @@ class DashboardLabels:
     hotspot: str
     vram: str
     resources_title: str
-    resources_subtitle: str
     ram_usage: str
     system_disk: str
     disk_high: str
     network: str
-    network_live: str
     codex_title: str
     codex_account: str
     codex_week_remaining: str
@@ -59,12 +57,10 @@ _LABELS: dict[str, DashboardLabels] = {
         hotspot="HOT",
         vram="VRAM",
         resources_title="SYSTEM / RESOURCES",
-        resources_subtitle="MEM / IO / NET",
         ram_usage="RAM USAGE",
-        system_disk="SYSTEM DISK",
-        disk_high="DISK / HIGH",
+        system_disk="DISK C:",
+        disk_high="DISK C: / HIGH",
         network="NETWORK",
-        network_live="LIVE",
         codex_title="CODEX / WEEKLY BUDGET",
         codex_account="ACCOUNT",
         codex_week_remaining="WEEK REMAINING",
@@ -97,12 +93,10 @@ _LABELS: dict[str, DashboardLabels] = {
         hotspot="热点",
         vram="显存",
         resources_title="系统 / 资源占用",
-        resources_subtitle="RAM / 磁盘 / 网络",
         ram_usage="RAM 占用",
-        system_disk="系统磁盘",
-        disk_high="磁盘 / 偏高",
+        system_disk="C盘",
+        disk_high="C盘 / 偏高",
         network="网络",
-        network_live="实时",
         codex_title="CODEX / 每周额度",
         codex_account="账户",
         codex_week_remaining="本周剩余",

@@ -69,9 +69,7 @@ class Settings:
     screen_width: int = 1072
     screen_height: int = 1448
     cpu_name: str = "INTEL CORE I5-12490F"
-    cpu_code: str = "A0"
     gpu_name: str = "AMD RADEON RX 6600 XT"
-    gpu_code: str = "B1"
     sensor_bridge: Path = PROJECT_ROOT / "vendor" / "librehardwaremonitor" / "KindleMonitor.SensorBridge.exe"
     ryzen_master_cli: Path = default_ryzen_master_cli()
     codex_binary: Path = default_codex_binary()
@@ -110,9 +108,7 @@ def load_settings(path: Path | None = None) -> Settings:
         "ai_monitor": dashboard.get("ai_monitor"),
         "machine_name": dashboard.get("machine_name"),
         "cpu_name": dashboard.get("cpu_name"),
-        "cpu_code": dashboard.get("cpu_code"),
         "gpu_name": dashboard.get("gpu_name"),
-        "gpu_code": dashboard.get("gpu_code"),
     }
     for key, value in mapping.items():
         if value is None:

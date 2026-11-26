@@ -1,5 +1,7 @@
+# 硬件与系统指标后台采集模块；聚合 LibreHardwareMonitor 桥接、可选 Ryzen Master CLI 与 psutil，并按真实采样周期维护 120 秒负载历史供 render.py 渲染。
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import subprocess
@@ -22,6 +24,29 @@ class Sensor:
     sensor_id: str
 
 
+def _find_sensor(
+    sensors: list[Sensor],
+    hardware_type: str | tuple[str, ...],
+    sensor_type: str,
+    names: tuple[str, ...],
+    *,
+    positive: bool = False,
+) -> float | None:
+    """按硬件类型、传感器类型与名称关键词查找首个匹配传感器数值。"""
+    hardware_types = (hardware_type,) if isinstance(hardware_type, str) else hardware_type
+    lowered = tuple(item.lower() for item in names)
+    for sensor in sensors:
+        if sensor.hardware_type not in hardware_types or sensor.sensor_type != sensor_type:
+            continue
+        sensor_name = sensor.sensor_name.lower()
+        if not any(name in sensor_name for name in lowered):
+            continue
+        if positive and sensor.value <= 0:
+            continue
+        return sensor.value
+    return None
+
+
 @dataclass
 class SensorSnapshot:
     timestamp: float = 0.0
@@ -37,6 +62,8 @@ class SensorSnapshot:
     network_up_bps: float = 0.0
     network_down_bps: float = 0.0
     uptime_seconds: float = 0.0
+    cpu_history: tuple[float, ...] = ()
+    gpu_history: tuple[float, ...] = ()
     error: str | None = None
     amd_error: str | None = None
 
@@ -48,18 +75,8 @@ class SensorSnapshot:
         *,
         positive: bool = False,
     ) -> float | None:
-        hardware_types = (hardware_type,) if isinstance(hardware_type, str) else hardware_type
-        lowered = tuple(item.lower() for item in names)
-        for sensor in self.sensors:
-            if sensor.hardware_type not in hardware_types or sensor.sensor_type != sensor_type:
-                continue
-            sensor_name = sensor.sensor_name.lower()
-            if not any(name in sensor_name for name in lowered):
-                continue
-            if positive and sensor.value <= 0:
-                continue
-            return sensor.value
-        return None
+        """在当前快照的传感器列表中查找首个匹配读数。"""
+        return _find_sensor(self.sensors, hardware_type, sensor_type, names, positive=positive)
 
 
 _NUMBER = r"([-+]?\d+(?:\.\d+)?)"
@@ -194,7 +211,14 @@ class SensorSampler:
         self.bridge = bridge
         self.interval = interval
         self._lock = threading.Lock()
-        self._snapshot = SensorSnapshot()
+        # 按真实采样周期计算覆盖 120 秒所需的样本点数（默认 2 秒间隔即 61 点）。
+        history_len = max(2, int(round(120.0 / max(1.0, interval))) + 1)
+        self._cpu_history: deque[float] = deque([0.0] * history_len, maxlen=history_len)
+        self._gpu_history: deque[float] = deque([0.0] * history_len, maxlen=history_len)
+        self._snapshot = SensorSnapshot(
+            cpu_history=tuple(self._cpu_history),
+            gpu_history=tuple(self._gpu_history),
+        )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._previous_net = psutil.net_io_counters()
@@ -242,10 +266,18 @@ class SensorSampler:
             amd_sensors, amd_error = self._ryzen_master.snapshot()
             sensors = [*sensors, *amd_sensors]
 
+        cpu_percent = psutil.cpu_percent(interval=None)
+        cpu_load = _find_sensor(sensors, "Cpu", "Load", ("cpu total",))
+        if cpu_load is None:
+            cpu_load = cpu_percent
+        gpu_load = _find_sensor(sensors, ("GpuNvidia", "GpuAmd", "GpuIntel"), "Load", ("gpu core",))
+        self._cpu_history.append(max(0.0, min(100.0, float(cpu_load))))
+        self._gpu_history.append(max(0.0, min(100.0, float(gpu_load or 0.0))))
+
         return SensorSnapshot(
             timestamp=now,
             sensors=sensors,
-            cpu_percent=psutil.cpu_percent(interval=None),
+            cpu_percent=cpu_percent,
             cpu_frequency_mhz=cpu_frequency.current if cpu_frequency else None,
             memory_percent=memory.percent,
             memory_used_gib=memory.used / 2**30,
@@ -256,6 +288,8 @@ class SensorSampler:
             network_up_bps=up,
             network_down_bps=down,
             uptime_seconds=max(0.0, now - psutil.boot_time()),
+            cpu_history=tuple(self._cpu_history),
+            gpu_history=tuple(self._gpu_history),
             error=error,
             amd_error=amd_error,
         )

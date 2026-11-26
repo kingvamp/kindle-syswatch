@@ -16,9 +16,7 @@ language = "en"
 ai_monitor = "codex"
 machine_name = "MY-PC"
 cpu_name = "INTEL CORE I5-12490F"
-cpu_code = "A0"
 gpu_name = "AMD RADEON RX 6600 XT"
-gpu_code = "B1"
 
 [paths]
 sensor_bridge = "vendor/librehardwaremonitor/KindleMonitor.SensorBridge.exe"

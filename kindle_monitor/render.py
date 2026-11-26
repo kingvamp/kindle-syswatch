@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import io
 import math
-from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -63,6 +63,14 @@ def _fmt_rate(bytes_per_second: float) -> str:
     return "0 B/s"
 
 
+@dataclass(frozen=True)
+class KindleBattery:
+    """Kindle 设备端上报的实时电量百分比与充电状态。"""
+
+    level: int
+    charging: bool = False
+
+
 @dataclass
 class DashboardMetrics:
     cpu_load: float
@@ -86,9 +94,6 @@ class DashboardRenderer:
         self.labels = get_labels(settings.language)
         self._font_cache: dict[tuple[Path, int], ImageFont.FreeTypeFont] = {}
         self._baseline_cache: dict[tuple[Path, int, Path, int], int] = {}
-        # The sensor sampler runs every two seconds, so 61 points cover 120 seconds.
-        self.cpu_history: deque[float] = deque([0.0] * 61, maxlen=61)
-        self.gpu_history: deque[float] = deque([0.0] * 61, maxlen=61)
 
     def _load_font(self, path: Path, size: int) -> ImageFont.FreeTypeFont:
         """加载并缓存指定路径与字号的字体文件，文件缺失时显式报错。"""
@@ -353,7 +358,13 @@ class DashboardRenderer:
         percent = max(0.0, min(100.0, percent))
         total_width = x2 - x1
         segment_width = (total_width - gap * (segments - 1)) / segments
-        active = int(round(percent * segments / 100.0))
+        # 仅当 0% 时全空、100% 时全满，中间值夹紧在 1..segments-1 避免 98% 显示成满格。
+        if percent <= 0.0:
+            active = 0
+        elif percent >= 100.0:
+            active = segments
+        else:
+            active = max(1, min(segments - 1, int(round(percent * segments / 100.0))))
         for index in range(segments):
             left = round(x1 + index * (segment_width + gap))
             right = round(left + segment_width)
@@ -362,43 +373,117 @@ class DashboardRenderer:
             else:
                 draw.rectangle((left, y1, right, y2), outline=outline, width=4)
 
-    def _header(self, draw: ImageDraw.ImageDraw, width: int, now: datetime) -> None:
-        """绘制单行极简标题栏：左侧主机名，右侧日期与大号时间，按字盒统一基线对齐。"""
-        center_y = 72
+    @staticmethod
+    def _charging_bolt(draw: ImageDraw.ImageDraw, x: int, top_y: int, height: int = 24) -> None:
+        """绘制高对比度单色实心充电闪电图标。"""
+        mid_y = top_y + height // 2
+        points = [
+            (x + 9, top_y),
+            (x, mid_y + 1),
+            (x + 6, mid_y + 1),
+            (x + 4, top_y + height),
+            (x + 14, mid_y - 2),
+            (x + 8, mid_y - 2),
+        ]
+        draw.polygon(points, fill=BRIGHT)
+
+    @staticmethod
+    def _battery_icon(
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        top_y: int,
+        level: int,
+        *,
+        width: int = 44,
+        height: int = 24,
+    ) -> None:
+        """绘制单色电池外框、正极凸起及按实际电量比例填充的内部电量条。"""
+        clamped = max(0, min(100, level))
+        body_right = x + width - 5
+        draw.rectangle((x, top_y, body_right, top_y + height), outline=WHITE, width=3)
+        draw.rectangle((body_right + 1, top_y + 6, x + width, top_y + height - 6), fill=BRIGHT)
+
+        fill_left = x + 5
+        fill_top = top_y + 5
+        fill_right = body_right - 5
+        fill_bottom = top_y + height - 5
+        max_fill_w = max(0, fill_right - fill_left)
+        if clamped > 0 and max_fill_w > 0:
+            fill_w = max_fill_w if clamped >= 100 else max(2, round(max_fill_w * clamped / 100.0))
+            draw.rectangle((fill_left, fill_top, fill_left + fill_w, fill_bottom), fill=BRIGHT)
+
+    def _header(
+        self,
+        draw: ImageDraw.ImageDraw,
+        width: int,
+        now: datetime,
+        kindle_battery: KindleBattery | None = None,
+    ) -> None:
+        """绘制紧凑单行标题栏：左侧时间与日期，正中主机名，右上角 Kindle 电量与充电状态。"""
+        center_y = 54
+        left_x = 28
         right_x = width - 26
 
-        # 先按时间字盒在标题栏内垂直居中，再让日期与主机名对齐同一底边基线。
+        # 左侧：时间在上、日期在下，按实际落墨字盒在顶栏内整体垂直居中。
         time_text = now.strftime("%H:%M")
-        time_size = 64
-        time_probe = self._text_bbox(draw, (right_x, 0), time_text, time_size, bold=True, anchor="ra")
-        time_y = round(center_y - (time_probe[1] + time_probe[3]) / 2.0)
-        time_box = self._text_bbox(draw, (right_x, time_y), time_text, time_size, bold=True, anchor="ra")
-        baseline_y = time_box[3]
-        self._text(draw, (right_x, time_y), time_text, time_size, bold=True, fill=BRIGHT, anchor="ra")
-
+        time_size = 48
         date_text = now.strftime("%Y.%m.%d")
-        date_size = 32
-        date_right = int(time_box[0]) - 28
-        date_probe = self._text_bbox(draw, (date_right, 0), date_text, date_size, bold=True, anchor="ra")
-        date_y = round(baseline_y - date_probe[3])
-        date_box = self._text_bbox(draw, (date_right, date_y), date_text, date_size, bold=True, anchor="ra")
-        self._text(draw, (date_right, date_y), date_text, date_size, bold=True, fill=WHITE, anchor="ra")
+        date_size = 22
+        time_probe = self._text_bbox(draw, (left_x, 0), time_text, time_size, bold=True)
+        date_probe = self._text_bbox(draw, (left_x, 0), date_text, date_size, bold=True)
+        time_h = time_probe[3] - time_probe[1]
+        date_h = date_probe[3] - date_probe[1]
+        line_gap = 8
+        block_top = round(center_y - (time_h + line_gap + date_h) / 2.0)
 
-        # 左侧竖条与时间上下沿齐平微扩，作为整行视觉锚点。
-        draw.rectangle((28, int(time_box[1]) - 4, 42, int(baseline_y) + 4), fill=BRIGHT)
+        time_y = round(block_top - time_probe[1])
+        date_y = round(block_top + time_h + line_gap - date_probe[1])
+        time_box = self._text_bbox(draw, (left_x, time_y), time_text, time_size, bold=True)
+        date_box = self._text_bbox(draw, (left_x, date_y), date_text, date_size, bold=True)
+        self._text(draw, (left_x, time_y), time_text, time_size, bold=True, fill=BRIGHT)
+        self._text(draw, (left_x, date_y), date_text, date_size, bold=True, fill=WHITE)
+        left_block_right = max(int(time_box[2]), int(date_box[2]))
 
-        host_x = 62
+        # 右上角：与 Kindle 原版一致的「[闪电] 百分比 [电池图标]」排布，水平中线与左侧时间严格对应。
+        right_block_left = right_x
+        if kindle_battery is not None:
+            level = max(0, min(100, kindle_battery.level))
+            battery_center_y = (time_box[1] + time_box[3]) / 2.0
+            icon_w = 46
+            icon_h = 24
+            icon_x = right_x - icon_w
+            icon_top = round(battery_center_y - icon_h / 2.0)
+            self._battery_icon(draw, icon_x, icon_top, level, width=icon_w, height=icon_h)
+
+            pct_text = f"{level}%"
+            pct_size = 32
+            pct_right = icon_x - 10
+            pct_probe = self._text_bbox(draw, (pct_right, 0), pct_text, pct_size, bold=True, anchor="ra")
+            pct_y = round(battery_center_y - (pct_probe[1] + pct_probe[3]) / 2.0)
+            pct_box = self._text_bbox(draw, (pct_right, pct_y), pct_text, pct_size, bold=True, anchor="ra")
+            self._text(draw, (pct_right, pct_y), pct_text, pct_size, bold=True, fill=BRIGHT, anchor="ra")
+            right_block_left = int(pct_box[0])
+
+            if kindle_battery.charging:
+                bolt_w = 14
+                bolt_x = right_block_left - 8 - bolt_w
+                self._charging_bolt(draw, bolt_x, icon_top, height=icon_h)
+                right_block_left = bolt_x
+
+        # 正中：主机名在整行水平与垂直居中，按左右可用空间的较小半宽对称限宽防止重叠。
+        center_x = width // 2
         host_text = self.settings.machine_name
-        max_host_width = max(120, int(date_box[0]) - 28 - host_x)
+        half_space = min(center_x - (left_block_right + 24), (right_block_left - 24) - center_x)
+        max_host_width = max(120, half_space * 2)
         host_size = 56
         while host_size > 28:
             host_font, _ = self._resolve_text_style(host_text, host_size, True)
             if draw.textlength(host_text, font=host_font) <= max_host_width:
                 break
             host_size -= 2
-        host_probe = self._text_bbox(draw, (host_x, 0), host_text, host_size, bold=True)
-        host_y = round(baseline_y - host_probe[3])
-        self._text(draw, (host_x, host_y), host_text, host_size, bold=True, fill=BRIGHT)
+        host_probe = self._text_bbox(draw, (center_x, 0), host_text, host_size, bold=True, anchor="ma")
+        host_y = round(center_y - (host_probe[1] + host_probe[3]) / 2.0)
+        self._text(draw, (center_x, host_y), host_text, host_size, bold=True, fill=BRIGHT, anchor="ma")
 
     def _card_header(
         self,
@@ -406,7 +491,6 @@ class DashboardRenderer:
         box: tuple[int, int, int, int],
         title: str,
         device: str,
-        code: str,
     ) -> None:
         """绘制 CPU/GPU 卡片顶部标题栏并自适应缩放过长的设备名称。"""
         x1, y1, x2, _ = box
@@ -414,10 +498,7 @@ class DashboardRenderer:
         self._text(draw, (x1 + 28, y1 + 17), title, 31, bold=True, fill=BRIGHT)
         self._text(draw, (x1 + 101, y1 + 22), "/", 23, bold=True, fill=WHITE)
         device_x = x1 + 135
-        code_right = x2 - 24
-        code_font, _ = self._resolve_text_style(code, 22, True)
-        code_width = int(draw.textlength(code, font=code_font))
-        max_device_width = code_right - code_width - 16 - device_x
+        max_device_width = (x2 - 24) - device_x
         device_size = 22
         while device_size > 16:
             device_font, _ = self._resolve_text_style(device, device_size, True)
@@ -425,14 +506,14 @@ class DashboardRenderer:
                 break
             device_size -= 1
         self._text(draw, (device_x, y1 + 20), device, device_size, bold=True, fill=WHITE)
-        self._text(draw, (code_right, y1 + 20), code, 22, bold=True, fill=WHITE, anchor="ra")
 
     def _chart(
         self,
         draw: ImageDraw.ImageDraw,
-        history: deque[float],
+        history: Sequence[float],
         box: tuple[int, int, int, int],
     ) -> None:
+        """绘制 120 秒负载折线图与百分比参考网格。"""
         x1, y1, x2, y2 = box
         self._text(draw, (x1 - 38, y1 - 17), "100", 18, bold=True, fill=WHITE)
         self._text(draw, (x1 - 29, (y1 + y2) // 2 - 10), "50", 18, bold=True, fill=WHITE)
@@ -458,17 +539,17 @@ class DashboardRenderer:
         *,
         title: str,
         device: str,
-        code: str,
         load: float | None,
         temp: float | None,
         telemetry: list[tuple[str, str]],
-        history: deque[float],
+        history: Sequence[float],
+        temp_note: str | None = None,
     ) -> None:
+        """绘制 CPU/GPU 硬件监控卡片（核心负载、温度/热点、120 秒曲线与底部指标）。"""
         self._frame(draw, box)
-        self._card_header(draw, box, title, device, code)
+        self._card_header(draw, box, title, device)
         x1, y1, x2, y2 = box
         value = max(0.0, load or 0.0)
-        history.append(value)
 
         self._text(draw, (x1 + 29, y1 + 87), self.labels.core_load, 22, bold=True, fill=WHITE)
         load_size = 82 if value < 100 else 68
@@ -481,7 +562,8 @@ class DashboardRenderer:
             unit_size=39,
         )
 
-        self._text(draw, (x1 + 309, y1 + 87), self.labels.temp, 22, bold=True, fill=WHITE)
+        # 温度标签与下方温度数值左沿严格对齐，GPU 热点紧排在温度数值正下方。
+        self._text(draw, (x1 + 323, y1 + 87), self.labels.temp, 22, bold=True, fill=WHITE)
         thermal = "--.-" if temp is None else f"{temp:0.1f}"
         self._value_with_unit(
             draw,
@@ -491,6 +573,8 @@ class DashboardRenderer:
             value_size=51,
             unit_size=27,
         )
+        if temp_note:
+            self._text(draw, (x1 + 323, y1 + 196), temp_note, 20, bold=True, fill=WHITE)
 
         self._segmented_bar(
             draw,
@@ -530,7 +614,6 @@ class DashboardRenderer:
         x1, y1, x2, y2 = box
         draw.line((x1 + 8, y1 + 57, x2 - 8, y1 + 57), fill=WHITE, width=4)
         self._text(draw, (x1 + 27, y1 + 17), self.labels.resources_title, 28, bold=True, fill=BRIGHT)
-        self._text(draw, (x2 - 28, y1 + 18), self.labels.resources_subtitle, 21, bold=True, fill=WHITE, anchor="ra")
 
         divider1 = x1 + 341
         divider2 = x1 + 727
@@ -593,11 +676,10 @@ class DashboardRenderer:
         # Network column.
         net_left = divider2 + 30
         self._text(draw, (net_left, y1 + 81), self.labels.network, 22, bold=True, fill=WHITE)
-        self._text(draw, (x2 - 28, y1 + 74), self.labels.network_live, 34, bold=True, fill=BRIGHT, anchor="ra")
-        self._text(draw, (net_left + 3, y1 + 132), "↓", 37, fill=BRIGHT)
-        self._text(draw, (net_left + 51, y1 + 136), _fmt_rate(snapshot.network_down_bps), 26, bold=True, fill=WHITE)
-        self._text(draw, (net_left + 3, y1 + 177), "↑", 37, fill=BRIGHT)
-        self._text(draw, (net_left + 51, y1 + 181), _fmt_rate(snapshot.network_up_bps), 26, bold=True, fill=WHITE)
+        self._text(draw, (net_left + 3, y1 + 126), "↓", 40, fill=BRIGHT)
+        self._text(draw, (net_left + 51, y1 + 131), _fmt_rate(snapshot.network_down_bps), 30, bold=True, fill=BRIGHT)
+        self._text(draw, (net_left + 3, y1 + 178), "↑", 40, fill=BRIGHT)
+        self._text(draw, (net_left + 51, y1 + 183), _fmt_rate(snapshot.network_up_bps), 30, bold=True, fill=BRIGHT)
 
     def _codex(self, draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], codex: CodexUsage) -> None:
         """绘制 Codex 每周剩余额度、套餐及重置倒计时卡片。"""
@@ -671,11 +753,11 @@ class DashboardRenderer:
         pct_text = f"{bucket.remaining_percent}%"
 
         self._text(draw, (cell_left, row_top + 13), pool_name, 23, bold=True, fill=WHITE)
-        self._text(draw, (cell_right - 102, row_top + 15), reset_text, 20, bold=True, fill=DIM, anchor="ra")
+        self._text(draw, (cell_right - 102, row_top + 15), reset_text, 20, bold=True, fill=WHITE, anchor="ra")
         self._text(draw, (cell_right, row_top + 4), pct_text, 38, bold=True, fill=BRIGHT, anchor="ra")
         self._segmented_bar(
             draw,
-            (cell_left, row_top + 52, cell_right, row_top + 78),
+            (cell_left, row_top + 54, cell_right, row_top + 82),
             bucket.remaining_percent,
             segments=14,
             gap=4,
@@ -782,7 +864,7 @@ class DashboardRenderer:
         self._dashed_line(draw, (x1 + 28, mid_y), (mid_x - 24, mid_y), dash=2, gap=3, fill=DIM)
         self._dashed_line(draw, (mid_x + 28, mid_y), (x2 - 28, mid_y), dash=2, gap=3, fill=DIM)
 
-        row_tops = (y1 + 69, mid_y + 16)
+        row_tops = (y1 + 72, mid_y + 19)
         col_bounds = ((x1 + 28, mid_x - 24), (mid_x + 28, x2 - 28))
         for idx, bucket in enumerate(buckets[:4]):
             col = idx // 2
@@ -896,8 +978,9 @@ class DashboardRenderer:
         snapshot: SensorSnapshot,
         codex: CodexUsage,
         antigravity: AntigravityUsage | None = None,
+        kindle_battery: KindleBattery | None = None,
     ) -> tuple[bytes, Image.Image]:
-        """将传感器快照与当前启用的 AI 配额渲染为 PNG 字节流和 Pillow 图像对象。"""
+        """将传感器快照、AI 配额与可选 Kindle 电量渲染为 PNG 字节流和 Pillow 图像对象。"""
         metrics = self.metrics(snapshot)
         image = Image.new("L", (self.settings.screen_width, self.settings.screen_height), BLACK)
         draw = ImageDraw.Draw(image)
@@ -906,13 +989,13 @@ class DashboardRenderer:
         now = datetime.now()
 
         self._frame(draw, (0, 0, width - 1, height - 1), cut=14, inner_bottom=False)
-        self._header(draw, width, now)
+        self._header(draw, width, now, kindle_battery)
 
         margin = 21
         gap = 20
         card_width = (width - margin * 2 - gap) // 2
-        cpu_box = (margin, 142, margin + card_width, 754)
-        gpu_box = (margin + card_width + gap, 142, width - margin, 754)
+        cpu_box = (margin, 106, margin + card_width, 738)
+        gpu_box = (margin + card_width + gap, 106, width - margin, 738)
 
         cpu_telemetry = [
             (self.labels.power, "--W" if metrics.cpu_power is None else f"{metrics.cpu_power:0.0f}W"),
@@ -923,18 +1006,23 @@ class DashboardRenderer:
             cpu_box,
             title="CPU",
             device=self.settings.cpu_name,
-            code=self.settings.cpu_code,
             load=metrics.cpu_load,
             temp=metrics.cpu_temp,
             telemetry=cpu_telemetry,
-            history=self.cpu_history,
+            history=snapshot.cpu_history,
         )
 
-        vram = "--.-G"
-        if metrics.gpu_memory_used is not None:
+        if metrics.gpu_memory_used is not None and metrics.gpu_memory_total is not None and metrics.gpu_memory_total > 0:
+            used_gib = metrics.gpu_memory_used / 1024
+            total_gib = metrics.gpu_memory_total / 1024
+            total_text = f"{total_gib:0.0f}" if abs(total_gib - round(total_gib)) < 0.1 else f"{total_gib:0.1f}"
+            vram = f"{used_gib:0.1f}/{total_text}G"
+        elif metrics.gpu_memory_used is not None:
             vram = f"{metrics.gpu_memory_used / 1024:0.1f}G"
+        else:
+            vram = "--.-G"
+        gpu_hotspot_text = "--°C" if metrics.gpu_hotspot is None else f"{metrics.gpu_hotspot:0.0f}°C"
         gpu_telemetry = [
-            (self.labels.hotspot, "--°C" if metrics.gpu_hotspot is None else f"{metrics.gpu_hotspot:0.0f}°C"),
             (self.labels.power, "--W" if metrics.gpu_power is None else f"{metrics.gpu_power:0.0f}W"),
             (self.labels.vram, vram),
         ]
@@ -943,15 +1031,15 @@ class DashboardRenderer:
             gpu_box,
             title="GPU",
             device=self.settings.gpu_name,
-            code=self.settings.gpu_code,
             load=metrics.gpu_load,
             temp=metrics.gpu_temp,
             telemetry=gpu_telemetry,
-            history=self.gpu_history,
+            history=snapshot.gpu_history,
+            temp_note=f"{self.labels.hotspot} {gpu_hotspot_text}",
         )
 
-        self._resources(draw, (margin, 776, width - margin, 1029), snapshot)
-        ai_box = (margin, 1051, width - margin, 1337)
+        self._resources(draw, (margin, 760, width - margin, 1013), snapshot)
+        ai_box = (margin, 1035, width - margin, 1337)
         if self.settings.ai_monitor == "antigravity":
             active_ai: CodexUsage | AntigravityUsage = antigravity or AntigravityUsage(False, error="not fetched yet")
             self._antigravity(draw, ai_box, active_ai)

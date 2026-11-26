@@ -6,7 +6,7 @@
 - `kindle_monitor/config.py`：读取并校验 `config.toml`，统一管理服务参数、界面语言（`en` / `zh`）、AI 监控来源（`codex` / `antigravity`）、文案配置及外部程序与字体路径。
 - `kindle_monitor/i18n.py`：强类型多语言文案定义（`DashboardLabels`）、Antigravity 配额池与订阅等级映射，以及语言感知的时长与重置倒计时格式化。
 - `kindle_monitor/render.py`：使用 Pillow 渲染 1072×1448 单色 PNG，负责双字体按字集自动选择、字体缓存、字盒垂直对齐，以及 Codex / Antigravity 多配额池卡片渲染。
-- `kindle_monitor/sensors.py`：聚合 LibreHardwareMonitor 桥接进程、可选 AMD Ryzen Master CLI 与 `psutil` 系统指标。
+- `kindle_monitor/sensors.py`：聚合 LibreHardwareMonitor 桥接进程、可选 AMD Ryzen Master CLI 与 `psutil` 系统指标，并按真实采样周期在后台维护精准 120 秒 CPU/GPU 负载历史队列（与 HTTP 刷新频率解耦）。
 - `kindle_monitor/codex_usage.py`：通过本地 `codex app-server` 读取 Codex 账号每周剩余额度与重置时间。
 - `kindle_monitor/antigravity_usage.py`：通过官方 `agy --settings` 会话级 `statusLine` 回调在隐藏 Windows ConPTY 中采集 Antigravity 多配额池与订阅等级，并作为状态栏钩子入口（`python -m kindle_monitor.antigravity_usage --capture ...`）。
 - `sensor_bridge/Program.cs`：.NET 只读传感器采集桥接程序，以 JSON 行流持续向 Python 端输出硬件传感器快照。
